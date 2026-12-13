@@ -8,7 +8,7 @@ Claude Code 에게 **"카톡 ○○방 읽고 요약해줘"**, **"카톡 ○○�
 
 1. **윈도우 PC** (맥은 안 됩니다)
 2. **카카오톡 PC** 설치 후 로그인
-3. **Claude Code** (윈도우용 Claude Code 를 깔면 Git 도 함께 준비됩니다)
+3. **Claude Code**
 4. **윈도우용 파이썬 3** ([python.org](https://www.python.org/downloads/) 에서 설치. 설치 첫 화면 아래쪽 `Add python.exe to PATH` 를 꼭 체크). 추가로 깔 패키지는 없습니다.
 
 파이썬 확인: 설치 뒤 PowerShell 을 **새로** 열고 `python --version` 을 입력해 `Python 3.x.x` 가 나오면 됩니다. Microsoft Store 가 열리거나 오류가 나면 위 체크를 하고 다시 설치하세요.
@@ -29,7 +29,7 @@ https://github.com/hanbyeolsystem/kaka-control 이 스킬을 내 ~/.claude/skill
 git clone https://github.com/hanbyeolsystem/kaka-control "$env:USERPROFILE\.claude\skills\kaka-control"
 ```
 
-`git` 을 찾을 수 없다고 나오면 방법 3 을 쓰세요.
+Git for Windows 가 있어야 합니다. `git` 을 찾을 수 없다고 나오면 방법 1 이나 방법 3 을 쓰세요.
 
 ### 방법 3. 압축 파일로
 
@@ -57,7 +57,7 @@ Claude 가 `보냈습니다: [방 이름] 글` 이라고 하면 성공입니다.
 - 단톡방은 **다른 사람의 글도 AI 에게 넘어갑니다.** 업무방, 모임방은 참여자 동의를 받고 쓰세요. 고객 개인정보가 오가는 방은 맡기지 마세요.
 - 카카오 공식 기능이 아닙니다. **여러 방에 돌리기, 광고, 반복 자동 발송은 하지 마세요.** 계정이 제한될 수 있습니다.
 - 보낼 때 카톡 방 창이 1~2초 앞으로 나왔다 들어갑니다. 그동안 키보드를 누르지 마세요.
-- 이름이 같은 방이 여러 개면 보내지 않고 멈춥니다.
+- 보내기는 **열려 있는 방 창**에만 합니다. 안 열린 방이면 Claude 가 먼저 그 방을 읽어 맞는 방인지 확인한 뒤 보냅니다. 이름이 같은 방이 여러 개 열려 있으면 멈춥니다.
 - 카톡이 업데이트되면 안 될 수 있습니다. 그때는 새 버전을 받으세요.
 
 ## 새 버전 받기

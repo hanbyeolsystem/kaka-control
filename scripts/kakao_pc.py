@@ -7,7 +7,8 @@
 
 조건: 윈도우 + 카카오톡 PC 로그인 + 윈도우용 파이썬 3. 추가로 깔 패키지는 없습니다.
 읽기: 안 열린 방은 카톡 검색으로 엽니다. 위로 올려 예전 대화를 불러온 뒤 Ctrl+A, Ctrl+C 로 복사하고 클립보드는 되돌려 놓습니다.
-보내기: 방 이름이 정확히 같은 방이 하나일 때만 보냅니다. 방 창을 잠깐 앞으로 띄워 붙여넣기(Ctrl+V) 하고,
+보내기: 이미 열려 있는 방 창 중 이름이 정확히 같은 방 하나에만 보냅니다(안 열린 방은 read 로 먼저 열어 확인).
+        방 창을 잠깐 앞으로 띄워 붙여넣기(Ctrl+V) 하고,
         입력칸 글 전체가 보낼 글과 같은지 확인한 뒤 Enter. 보낸 뒤 대화창 끝에 그 글이 있는지 확인합니다.
 결과 줄: "보냈습니다:" = 성공 / "보내지 않았습니다" = 안 보냄 / "결과 불명" = 다시 보내지 말고 카톡 창을 직접 확인.
 한계: PC 카톡에 남은 대화만 보입니다(초대받기 전 대화는 안 보임). 사진, 파일은 '사진' '파일: 이름' 글자로만 나옵니다."""
@@ -43,7 +44,13 @@ for _f, _res, _args in [
 EnumProc = ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
 CF_UNICODETEXT = 13
 HINT = "메시지 입력"  # 빈 입력칸에 깔린 안내 글자. 빈칸을 읽으면 이 글자가 나옵니다(이 글자 그대로 쓰다 만 글은 빈칸으로 봄)
-NOT_HGLOBAL = {2, 3, 9, 14, 0x80, 0x82, 0x83, 0x8E}  # 비트맵·메타파일 핸들 형식. 같은 그림은 DIB 형식으로 함께 보관됩니다
+CF_ENHMETAFILE = 14
+SKIP = {2, 3, 9, 0x80, 0x82, 0x83, 0x8E}  # 비트맵·팔레트·옛 메타파일은 DIB·EMF 에서 윈도우가 다시 만들어 줌, 0x8x 는 화면 표시용
+gdi = ctypes.windll.gdi32
+gdi.GetEnhMetaFileBits.restype, gdi.GetEnhMetaFileBits.argtypes = W.UINT, [W.HANDLE, W.UINT, ctypes.c_void_p]
+gdi.SetEnhMetaFileBits.restype, gdi.SetEnhMetaFileBits.argtypes = W.HANDLE, [W.UINT, ctypes.c_char_p]
+gdi.DeleteEnhMetaFile.argtypes = [W.HANDLE]
+u.GetClipboardOwner.restype = W.HWND
 
 
 def title(h):
@@ -89,7 +96,7 @@ def find(name, exact=False):
 
 
 # ---- 클립보드: 쓰기 전에 통째로(글·그림·파일 복사) 보관했다가, 사용자가 그 사이 새로 복사하지 않았으면 되돌립니다
-_SEQ = None
+_SEQ, _CHANGED = None, False  # _SEQ: 마지막으로 우리가 바꾼 뒤의 클립보드 번호, _CHANGED: 한 번이라도 바꿨는지
 
 
 def _open(owner=None):
@@ -101,6 +108,7 @@ def _open(owner=None):
 
 
 def clip_save():
+    """클립보드 전체(글·그림·파일 복사)를 바이트로 보관. 하나라도 못 읽으면 아무것도 안 바꾸고 멈춥니다"""
     _open()
     try:
         out, f = [], 0
@@ -108,59 +116,89 @@ def clip_save():
             f = u.EnumClipboardFormats(f)
             if not f:
                 break
-            h = None if f in NOT_HGLOBAL else u.GetClipboardData(f)
+            if f in SKIP:
+                continue
+            h = u.GetClipboardData(f)
+            if f == CF_ENHMETAFILE and h:
+                n = gdi.GetEnhMetaFileBits(h, 0, None); b = ctypes.create_string_buffer(n)
+                if n and gdi.GetEnhMetaFileBits(h, n, b) == n:
+                    out.append((f, b.raw)); continue
+                h = None
             p = k.GlobalLock(h) if h else None
-            if p:
-                try:
-                    out.append((f, ctypes.string_at(p, k.GlobalSize(h))))
-                finally:
-                    k.GlobalUnlock(h)
+            if not p:
+                raise RuntimeError("지금 클립보드 내용(형식 %d)을 보관하지 못했습니다. 아무 글이나 한 번 복사해 두고 다시 해 보세요" % f)
+            try:
+                out.append((f, ctypes.string_at(p, k.GlobalSize(h))))
+            finally:
+                k.GlobalUnlock(h)
         return out
     finally:
         u.CloseClipboard()
 
 
-def _put(items):
-    global _SEQ
-    # 넣을 때만 주인 창을 만들고 바로 없앱니다. 주인 없이 비우면 SetClipboardData 가 실패할 수 있고,
-    # 주인 창을 남겨 두면 다른 프로그램이 복사할 때 이 창의 응답을 기다리며 멈춥니다
-    owner = u.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, None, None, None, None)
+def _put(items, expect_seq=None):
+    """클립보드를 items 로 바꿉니다. expect_seq 를 주면, 연 상태에서 번호가 다를 때(누가 새로 복사함) 손대지 않고 False"""
+    global _SEQ, _CHANGED
+    hs = []  # 비우기 전에 메모리부터 모두 마련
     try:
-        _open(owner)
-    except Exception:
-        u.DestroyWindow(owner); raise
-    try:
-        if not u.EmptyClipboard():
-            raise RuntimeError("클립보드를 비우지 못했습니다")
         for f, data in items:
-            h = k.GlobalAlloc(0x2, max(len(data), 1))
-            p = k.GlobalLock(h) if h else None
-            if not p:
-                if h:
-                    k.GlobalFree(h)
+            if f == CF_ENHMETAFILE:
+                h = gdi.SetEnhMetaFileBits(len(data), data)
+            else:
+                h = k.GlobalAlloc(0x2, max(len(data), 1)); p = k.GlobalLock(h) if h else None
+                if p:
+                    ctypes.memmove(p, data, len(data)); k.GlobalUnlock(h)
+                elif h:
+                    k.GlobalFree(h); h = None
+            if not h:
                 raise RuntimeError("클립보드 메모리를 잡지 못했습니다")
-            ctypes.memmove(p, data, len(data)); k.GlobalUnlock(h)
-            if not u.SetClipboardData(f, h):
-                k.GlobalFree(h)
-                raise RuntimeError("클립보드에 넣지 못했습니다")
+            hs.append((f, h))
+        # 넣을 때만 주인 창을 만들고 바로 없앱니다. 주인 없이 비우면 SetClipboardData 가 실패할 수 있고,
+        # 주인 창을 남겨 두면 다른 프로그램이 복사할 때 이 창의 응답을 기다리며 멈춥니다
+        owner = u.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, None, None, None, None)
+        try:
+            _open(owner)
+            emptied = False
+            try:
+                if expect_seq is not None and u.GetClipboardSequenceNumber() != expect_seq:
+                    return False
+                if not u.EmptyClipboard():
+                    raise RuntimeError("클립보드를 비우지 못했습니다")
+                emptied = _CHANGED = True
+                while hs:
+                    if not u.SetClipboardData(*hs[0]):
+                        raise RuntimeError("클립보드에 넣지 못했습니다")
+                    hs.pop(0)  # 이제 윈도우가 가진 메모리
+            finally:
+                u.CloseClipboard()
+                if emptied:
+                    _SEQ = u.GetClipboardSequenceNumber()
+        finally:
+            if owner:
+                u.DestroyWindow(owner)
+        return True
     finally:
-        u.CloseClipboard(); u.DestroyWindow(owner)
-    _SEQ = u.GetClipboardSequenceNumber()
+        for f, h in hs:
+            gdi.DeleteEnhMetaFile(h) if f == CF_ENHMETAFILE else k.GlobalFree(h)
 
 
 def clip_set(s):
     _put([(CF_UNICODETEXT, (s + "\0").encode("utf-16-le"))])
 
 
-def clip_text():
+def clip_text(pid):
+    """(클립보드 글, 그 글을 넣은 것이 pid 프로세스인가). 주인을 알 수 없으면 맞는 것으로 봄"""
     _open()
     try:
+        own, op = u.GetClipboardOwner(), W.DWORD()
+        if own:
+            u.GetWindowThreadProcessId(own, ctypes.byref(op))
         h = u.GetClipboardData(CF_UNICODETEXT)
         p = k.GlobalLock(h) if h else None
         if not p:
-            return ""
+            return "", True
         try:
-            return ctypes.wstring_at(p)
+            return ctypes.wstring_at(p), (not own or op.value == pid)
         finally:
             k.GlobalUnlock(h)
     finally:
@@ -168,9 +206,8 @@ def clip_text():
 
 
 def clip_restore(saved):
-    if _SEQ is not None and u.GetClipboardSequenceNumber() != _SEQ:
-        return  # 그 사이 사용자가 새로 복사했으니 덮어쓰지 않음
-    _put(saved)
+    """작업 전 클립보드로 되돌림. 그 사이 사용자가 새로 복사했으면 손대지 않고 False"""
+    return _put(saved, expect_seq=_SEQ) if _CHANGED else True
 
 
 def ctrl(hwnd, key):
@@ -189,11 +226,16 @@ def ctrl(hwnd, key):
 
 def copy_all(lst):
     global _SEQ
-    clip_set("")
+    pid = W.DWORD(); u.GetWindowThreadProcessId(lst, ctypes.byref(pid))
+    clip_set(""); mine = _SEQ
     ctrl(lst, ord("A")); time.sleep(0.2); ctrl(lst, ord("C"))
     for _ in range(40):
         time.sleep(0.1)
-        t = clip_text()
+        if u.GetClipboardSequenceNumber() == mine:
+            continue
+        t, ok = clip_text(pid.value)
+        if not ok:  # 카톡이 아닌 프로그램이 복사함 = 사용자가 새로 복사함. _SEQ 를 그대로 두어 되돌리기도 안 함
+            raise RuntimeError("작업 중에 다른 프로그램에서 복사가 일어나 멈춥니다. 다시 해 보세요")
         if t:
             _SEQ = u.GetClipboardSequenceNumber()  # 카톡이 넣은 복사본도 우리가 만든 것
             return t
@@ -285,70 +327,85 @@ def read(name, rounds=40):
                     break
                 last = len(txt)
     finally:
-        clip_restore(saved)
+        if not clip_restore(saved):
+            print("알림: 작업 중 새로 복사한 내용이 있어 클립보드는 그대로 두었습니다.", file=sys.stderr)
     first = re.search(r"^\d{4}년 \d+월 \d+일", txt, re.M)
     return title(top), (first.group(0) if first else "?"), txt
 
 
+def _send(top, ed, lst, text, st):
+    """보내기 본체. 결과 문장을 돌려줌. st["enter"] = Enter 를 눌렀는지(그 뒤 오류는 결과 불명)"""
+    if u.IsIconic(top):
+        u.ShowWindow(top, 9)
+    u.SetForegroundWindow(top); u.BringWindowToTop(top); u.SetFocus(ed); time.sleep(0.4)
+    if not focused(top, ed) or held():
+        return "방 창을 앞으로 못 띄웠거나 키가 눌려 있습니다. 보내지 않았습니다. 다시 해 보세요."
+    clip_set(text); time.sleep(0.1)
+    if keys((0x11, 0), (0x56, 0), (0x56, 1), (0x11, 1)) != 4:          # Ctrl+V
+        return "붙여넣기 키를 못 보냈습니다. 보내지 않았습니다. 그 방 입력칸을 확인해 주세요."
+    time.sleep(0.6)
+    got = nl(box_text(ed))
+    if got != nl(text):  # 지우지 않음: 사용자가 친 글일 수도 있어서 그대로 두고 알립니다
+        return "입력칸 글이 보낼 글과 달라 멈춥니다. 보내지 않았습니다. 그 방 입력칸을 확인하고 직접 지워 주세요: %s" % got[:60]
+    if not focused(top, ed) or held():
+        return "그 사이 다른 창으로 바뀌었거나 키가 눌려 있어 멈춥니다. 보내지 않았습니다. 그 방 입력칸에 붙여넣은 글이 남아 있습니다."
+    st["enter"] = True
+    if keys((0x0D, 0), (0x0D, 1)) == 0:                                  # Enter
+        st["enter"] = False
+        return "Enter 를 못 보냈습니다. 보내지 않았습니다. 그 방 입력칸에 글이 남아 있습니다."
+    time.sleep(1.2)
+    left = nl(box_text(ed))
+    if left == nl(text):  # 카톡은 보내면 입력칸을 비움(안내 글자와 같은 글은 처음부터 거절)
+        return "Enter 가 안 먹었습니다. 보내지 않았습니다. 그 방 입력칸에 글이 남아 있습니다."
+    if left not in ("", HINT) or not squash(copy_all(lst)).endswith(squash(text)):
+        return "결과 불명: 대화창 끝에서 보낸 글을 확인하지 못했습니다. 다시 보내지 말고 카톡 창을 직접 확인하세요."
+    return "보냈습니다: [%s] %s" % (title(top), text)
+
+
 def send(name, text):
+    """이미 열려 있는 방 창 중 이름이 정확히 같은 방 하나에만 보냅니다(닫힌 방을 검색으로 열지 않음:
+    같은 이름 방을 검색 결과에서 구분할 수 없어서). 안 열린 방은 read 로 먼저 열어 맞는 방인지 확인합니다"""
     if not name.strip() or not text.strip():
         sys.exit("방 이름과 보낼 글이 있어야 합니다. 보내지 않았습니다.")
-    fg = u.GetForegroundWindow()  # 방을 열기 전에 기억(나중에 돌아갈 창)
-    top = find(name, True) or open_room(name, True)
+    if nl(text) == HINT:
+        sys.exit("'%s' 는 빈 입력칸 안내 글자와 같아서 보낼 수 없습니다. 보내지 않았습니다." % HINT)
+    top = find(name, True)
     if not top:
-        sys.exit("이름이 정확히 '%s' 인 방을 못 찾았습니다. 보내지 않았습니다. (list 로 방 이름을 확인하세요)" % name)
+        sys.exit("이름이 정확히 '%s' 인 방 창이 열려 있지 않습니다. 보내지 않았습니다. (read 로 그 방을 먼저 열어 맞는 방인지 확인한 뒤 다시)" % name)
     ed = child(top, "RICHEDIT50W")
     lst = u.FindWindowExW(top, None, "EVA_VH_ListControl_Dblclk", None)
     if not ed or not lst:
         sys.exit("입력칸을 못 찾았습니다. 보내지 않았습니다.")
     if nl(box_text(ed)) not in ("", HINT):
         sys.exit("입력칸에 쓰던 글이 있어 멈춥니다. 보내지 않았습니다: %s" % nl(box_text(ed))[:60])
-    me, attached, stage = k.GetCurrentThreadId(), [], "before"
+    fg, me, attached, st, warn = u.GetForegroundWindow(), k.GetCurrentThreadId(), [], {"enter": False}, []
     try:
         for t in {u.GetWindowThreadProcessId(fg, None) if fg else 0, u.GetWindowThreadProcessId(top, None)} - {0, me}:
             if u.AttachThreadInput(me, t, True):
                 attached.append(t)
         saved = clip_save()
         try:
-            if u.IsIconic(top):
-                u.ShowWindow(top, 9)
-            u.SetForegroundWindow(top); u.BringWindowToTop(top); u.SetFocus(ed); time.sleep(0.4)
-            if not focused(top, ed) or held():
-                sys.exit("방 창을 앞으로 못 띄웠거나 키가 눌려 있습니다. 보내지 않았습니다. 다시 해 보세요.")
-            clip_set(text); time.sleep(0.1)
-            if keys((0x11, 0), (0x56, 0), (0x56, 1), (0x11, 1)) != 4:          # Ctrl+V
-                sys.exit("붙여넣기 키를 못 보냈습니다. 보내지 않았습니다. 그 방 입력칸을 확인해 주세요.")
-            time.sleep(0.6)
-            got = nl(box_text(ed))
-            if got != nl(text):  # 지우지 않음: 사용자가 친 글일 수도 있어서 그대로 두고 알립니다
-                sys.exit("입력칸 글이 보낼 글과 달라 멈춥니다. 보내지 않았습니다. 그 방 입력칸을 확인하고 직접 지워 주세요: %s" % got[:60])
-            if not focused(top, ed) or held():
-                sys.exit("그 사이 다른 창으로 바뀌었거나 키가 눌려 있어 멈춥니다. 보내지 않았습니다. 그 방 입력칸에 붙여넣은 글이 남아 있습니다.")
-            stage = "enter"
-            if keys((0x0D, 0), (0x0D, 1)) == 0:                                  # Enter
-                sys.exit("Enter 를 못 보냈습니다. 보내지 않았습니다. 그 방 입력칸에 글이 남아 있습니다.")
-            time.sleep(1.2)
-            left = nl(box_text(ed))
-            if left == nl(text):
-                sys.exit("Enter 가 안 먹었습니다. 보내지 않았습니다. 그 방 입력칸에 글이 남아 있습니다.")
-            if left not in ("", HINT) or not squash(copy_all(lst)).endswith(squash(text)):
-                sys.exit("결과 불명: 대화창 끝에서 보낸 글을 확인하지 못했습니다. 다시 보내지 말고 카톡 창을 직접 확인하세요.")
-            print("보냈습니다: [%s] %s" % (title(top), text))
-        except SystemExit:
-            raise
+            msg = _send(top, ed, lst, text, st)
         except Exception as e:
-            if stage == "enter":
-                sys.exit("결과 불명(%s). 다시 보내지 말고 카톡 창을 직접 확인하세요." % e)
-            sys.exit("오류로 멈춤(%s). 보내지 않았습니다." % e)
-        finally:
-            clip_restore(saved)
+            msg = ("결과 불명(%s). 다시 보내지 말고 카톡 창을 직접 확인하세요." if st["enter"] else "오류로 멈춤(%s). 보내지 않았습니다.") % e
+        try:
+            if not clip_restore(saved):
+                warn.append("작업 중 새로 복사한 내용이 있어 클립보드는 그대로 두었습니다.")
+        except Exception as e:
+            warn.append("클립보드를 되돌리지 못했습니다(%s)." % e)
+    except Exception as e:  # 클립보드 보관 실패 등, 아직 아무것도 안 함
+        msg = "오류로 멈춤(%s). 보내지 않았습니다." % e
     finally:
         try:
             if fg and fg != top and u.GetForegroundWindow() == top:  # 사용자가 다른 창으로 옮겼으면 뺏지 않음
                 u.SetForegroundWindow(fg)
-        finally:
-            for t in attached:
-                u.AttachThreadInput(me, t, False)
+        except Exception:
+            pass
+        for t in attached:
+            u.AttachThreadInput(me, t, False)
+    print("\n".join([msg] + ["알림: " + w for w in warn]))
+    if not msg.startswith("보냈습니다"):
+        sys.exit(1)
 
 
 if __name__ == "__main__":
@@ -367,11 +424,18 @@ if __name__ == "__main__":
     elif a.cmd == "read":
         if not a.room.strip() or a.rounds < 1:
             p.error("방 이름과 1 이상인 --rounds 가 필요합니다")
-        room, since, txt = read(a.room, a.rounds)
+        try:
+            room, since, txt = read(a.room, a.rounds)
+        except RuntimeError as e:  # 클립보드 문제 등
+            sys.exit("오류로 멈춤(%s)." % e)
         if a.out:
             open(a.out, "w", encoding="utf-8").write(txt)
             print("%s · %s 부터 · %d줄 → %s" % (room, since, txt.count("\n") + 1, a.out))
         else:
             print("%s · %s 부터\n%s" % (room, since, txt))
     else:
-        send(a.room, open(a.file, encoding="utf-8-sig").read() if a.file else a.text)
+        try:
+            msg = open(a.file, encoding="utf-8-sig").read() if a.file else a.text
+        except OSError as e:
+            sys.exit("보낼 글 파일을 못 읽었습니다(%s). 보내지 않았습니다." % e)
+        send(a.room, msg)
