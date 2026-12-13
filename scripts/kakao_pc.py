@@ -186,6 +186,7 @@ def _put(items, expect_seq=None):
             finally:
                 u.CloseClipboard()
                 if emptied:  # 넣다가 실패·중단돼도 우리가 바꾼 번호를 남겨야 원래대로 되돌릴 수 있음
+                    _SEQ = u.GetClipboardSequenceNumber()  # 먼저 닫은 직후 번호를 둠: 아래 확인을 기다리다 중단돼도 되돌리기가 됨
                     _SEQ = _own_seq(owner)
         finally:
             if owner:
@@ -380,10 +381,14 @@ def _send(top, ed, lst, text, st):
     if keys((0x0D, 0), (0x0D, 1)) == 0:                                  # Enter
         st["enter"] = False
         return "Enter 를 못 보냈습니다. 보내지 않았습니다. 그 방 입력칸에 글이 남아 있습니다."
-    time.sleep(1.2)
-    left = nl(box_text(ed))
-    if left == nl(text):  # 카톡은 보내면 입력칸을 비움(안내 글자와 같은 글은 처음부터 거절)
-        return "Enter 가 안 먹었습니다. 보내지 않았습니다. 그 방 입력칸에 글이 남아 있습니다."
+    for _ in range(10):  # 카톡은 보내면 입력칸을 비움(안내 글자와 같은 글은 처음부터 거절). 최대 3초 기다림
+        time.sleep(0.3)
+        left = nl(box_text(ed))
+        if left != nl(text):
+            break
+    if left == nl(text):  # Enter 가 늦게 처리될 수도 있어 '안 보냄'으로 단정하지 않음(다시 보내면 두 번 갈 수 있음)
+        return ("결과 불명: Enter 뒤에도 입력칸에 글이 그대로 있습니다. 다시 보내지 말고 카톡 창을 직접 확인하세요"
+                "(안 나갔으면 그 방 입력칸에서 Enter 만 누르면 됩니다).")
     if left not in ("", HINT) or not squash(copy_all(lst)).endswith(squash(text)):
         return "결과 불명: 대화창 끝에서 보낸 글을 확인하지 못했습니다. 다시 보내지 말고 카톡 창을 직접 확인하세요."
     return "보냈습니다: [%s] %s" % (title(top), text)
