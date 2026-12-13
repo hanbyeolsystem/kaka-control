@@ -112,7 +112,6 @@ def clip_save():
     global _SEQ, _CHANGED
     _open()
     try:
-        _SEQ, _CHANGED = u.GetClipboardSequenceNumber(), False
         out, f = [], 0
         while True:
             f = u.EnumClipboardFormats(f)
@@ -133,7 +132,20 @@ def clip_save():
                 out.append((f, ctypes.string_at(p, k.GlobalSize(h))))
             finally:
                 k.GlobalUnlock(h)
+        _SEQ, _CHANGED = u.GetClipboardSequenceNumber(), False  # 다 읽은 뒤: 읽기가 지연 렌더링을 불러 번호가 오를 수 있음
         return out
+    finally:
+        u.CloseClipboard()
+
+
+def _own_seq(owner):
+    """닫을 때도 번호가 오르므로 다시 열어, 주인이 아직 우리 창일 때만 그 번호를 우리 것으로. 아니면 -1(이후 쓰기·되돌리기 막음)"""
+    try:
+        _open()
+    except RuntimeError:
+        return -1
+    try:
+        return u.GetClipboardSequenceNumber() if owner and u.GetClipboardOwner() == owner else -1
     finally:
         u.CloseClipboard()
 
@@ -173,12 +185,8 @@ def _put(items, expect_seq=None):
                     hs.pop(0)  # 이제 윈도우가 가진 메모리
             finally:
                 u.CloseClipboard()
-            if emptied:
-                _open()
-                try:  # 닫는 사이 다른 프로그램이 복사했으면 맞지 않는 번호로 두어 이후 쓰기·되돌리기를 막음
-                    _SEQ = u.GetClipboardSequenceNumber() if owner and u.GetClipboardOwner() == owner else -1
-                finally:
-                    u.CloseClipboard()
+                if emptied:  # 넣다가 실패·중단돼도 우리가 바꾼 번호를 남겨야 원래대로 되돌릴 수 있음
+                    _SEQ = _own_seq(owner)
         finally:
             if owner:
                 u.DestroyWindow(owner)
@@ -236,20 +244,29 @@ def copy_all(lst):
     global _SEQ
     pid = W.DWORD(); u.GetWindowThreadProcessId(lst, ctypes.byref(pid))
     clip_set(""); mine = _SEQ
-    ctrl(lst, ord("A")); time.sleep(0.2); ctrl(lst, ord("C"))
-    for _ in range(40):
-        time.sleep(0.1)
-        if u.GetClipboardSequenceNumber() == mine:
-            continue
-        t, ok, seq = clip_text(pid.value)
-        if not ok:  # 카톡이 아닌 곳에서 복사함 = 사용자가 새로 복사함. _SEQ 를 그대로 두어 되돌리기도 안 함
-            raise RuntimeError("작업 중에 다른 곳에서 복사가 일어나 멈춥니다(그 복사 내용은 그대로 둠)")
-        if t:
-            time.sleep(0.15)
-            if u.GetClipboardSequenceNumber() == seq:  # 카톡이 다 넣고 끝났을 때만. 이 복사본도 우리가 만든 것
+    try:
+        ctrl(lst, ord("A")); time.sleep(0.2); ctrl(lst, ord("C"))
+        for _ in range(40):
+            time.sleep(0.1)
+            if u.GetClipboardSequenceNumber() == mine:
+                continue
+            t, ok, seq = clip_text(pid.value)
+            if not ok:  # 카톡이 아닌 곳에서 복사함 = 사용자가 새로 복사함. _SEQ 를 그대로 두어 되돌리기도 안 함
+                raise RuntimeError("작업 중에 다른 곳에서 복사가 일어나 멈춥니다(그 복사 내용은 그대로 둠)")
+            if t:
+                time.sleep(0.15)
+                if u.GetClipboardSequenceNumber() == seq:  # 카톡이 다 넣고 끝났을 때만. 이 복사본도 우리가 만든 것
+                    _SEQ = seq
+                    return t
+        return ""
+    except KeyboardInterrupt:  # 중단돼도 카톡이 이미 넣은 복사본은 우리 것으로 보아 원래 클립보드로 되돌리게
+        try:
+            t, ok, seq = clip_text(pid.value)
+            if ok and seq != mine:
                 _SEQ = seq
-                return t
-    return ""
+        except RuntimeError:
+            pass
+        raise
 
 
 class _KI(ctypes.Structure): _fields_ = [("vk", W.WORD), ("sc", W.WORD), ("fl", W.DWORD), ("t", W.DWORD), ("ex", ctypes.c_size_t)]
