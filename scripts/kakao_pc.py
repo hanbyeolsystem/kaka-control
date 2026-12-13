@@ -109,8 +109,10 @@ def _open(owner=None):
 
 def clip_save():
     """클립보드 전체(글·그림·파일 복사)를 바이트로 보관. 하나라도 못 읽으면 아무것도 안 바꾸고 멈춥니다"""
+    global _SEQ, _CHANGED
     _open()
     try:
+        _SEQ, _CHANGED = u.GetClipboardSequenceNumber(), False
         out, f = [], 0
         while True:
             f = u.EnumClipboardFormats(f)
@@ -171,8 +173,12 @@ def _put(items, expect_seq=None):
                     hs.pop(0)  # 이제 윈도우가 가진 메모리
             finally:
                 u.CloseClipboard()
-                if emptied:
-                    _SEQ = u.GetClipboardSequenceNumber()
+            if emptied:
+                _open()
+                try:  # 닫는 사이 다른 프로그램이 복사했으면 맞지 않는 번호로 두어 이후 쓰기·되돌리기를 막음
+                    _SEQ = u.GetClipboardSequenceNumber() if owner and u.GetClipboardOwner() == owner else -1
+                finally:
+                    u.CloseClipboard()
         finally:
             if owner:
                 u.DestroyWindow(owner)
@@ -183,22 +189,24 @@ def _put(items, expect_seq=None):
 
 
 def clip_set(s):
-    _put([(CF_UNICODETEXT, (s + "\0").encode("utf-16-le"))])
+    if not _put([(CF_UNICODETEXT, (s + "\0").encode("utf-16-le"))], expect_seq=_SEQ):
+        raise RuntimeError("작업 중에 다른 곳에서 복사가 일어나 멈춥니다(그 복사 내용은 그대로 둠)")
 
 
 def clip_text(pid):
-    """(클립보드 글, 그 글을 넣은 것이 pid 프로세스인가). 주인을 알 수 없으면 맞는 것으로 봄"""
+    """(클립보드 글, 넣은 것이 확실히 pid 프로세스인가, 그때 번호) - 한 번 연 구간에서 같이 읽음"""
     _open()
     try:
-        own, op = u.GetClipboardOwner(), W.DWORD()
+        own, op, seq = u.GetClipboardOwner(), W.DWORD(), u.GetClipboardSequenceNumber()
         if own:
             u.GetWindowThreadProcessId(own, ctypes.byref(op))
+        ok = bool(own) and op.value == pid  # 카톡은 복사할 때 주인 창을 남김(12-13 실측). 주인 없음은 확인 실패
         h = u.GetClipboardData(CF_UNICODETEXT)
         p = k.GlobalLock(h) if h else None
         if not p:
-            return "", True
+            return "", ok, seq
         try:
-            return ctypes.wstring_at(p), (not own or op.value == pid)
+            return ctypes.wstring_at(p), ok, seq
         finally:
             k.GlobalUnlock(h)
     finally:
@@ -233,12 +241,14 @@ def copy_all(lst):
         time.sleep(0.1)
         if u.GetClipboardSequenceNumber() == mine:
             continue
-        t, ok = clip_text(pid.value)
-        if not ok:  # 카톡이 아닌 프로그램이 복사함 = 사용자가 새로 복사함. _SEQ 를 그대로 두어 되돌리기도 안 함
-            raise RuntimeError("작업 중에 다른 프로그램에서 복사가 일어나 멈춥니다. 다시 해 보세요")
+        t, ok, seq = clip_text(pid.value)
+        if not ok:  # 카톡이 아닌 곳에서 복사함 = 사용자가 새로 복사함. _SEQ 를 그대로 두어 되돌리기도 안 함
+            raise RuntimeError("작업 중에 다른 곳에서 복사가 일어나 멈춥니다(그 복사 내용은 그대로 둠)")
         if t:
-            _SEQ = u.GetClipboardSequenceNumber()  # 카톡이 넣은 복사본도 우리가 만든 것
-            return t
+            time.sleep(0.15)
+            if u.GetClipboardSequenceNumber() == seq:  # 카톡이 다 넣고 끝났을 때만. 이 복사본도 우리가 만든 것
+                _SEQ = seq
+                return t
     return ""
 
 
@@ -386,13 +396,15 @@ def send(name, text):
         saved = clip_save()
         try:
             msg = _send(top, ed, lst, text, st)
-        except Exception as e:
-            msg = ("결과 불명(%s). 다시 보내지 말고 카톡 창을 직접 확인하세요." if st["enter"] else "오류로 멈춤(%s). 보내지 않았습니다.") % e
-        try:
-            if not clip_restore(saved):
-                warn.append("작업 중 새로 복사한 내용이 있어 클립보드는 그대로 두었습니다.")
-        except Exception as e:
-            warn.append("클립보드를 되돌리지 못했습니다(%s)." % e)
+        except (Exception, KeyboardInterrupt) as e:
+            why = "중단됨" if isinstance(e, KeyboardInterrupt) else str(e)
+            msg = ("결과 불명(%s). 다시 보내지 말고 카톡 창을 직접 확인하세요." if st["enter"] else "멈춤(%s). 보내지 않았습니다. 그 방 입력칸에 붙여넣은 글이 남아 있으면 직접 지워 주세요.") % why
+        finally:
+            try:
+                if not clip_restore(saved):
+                    warn.append("작업 중 새로 복사한 내용이 있어 클립보드는 그대로 두었습니다.")
+            except Exception as e:
+                warn.append("클립보드를 되돌리지 못했습니다(%s)." % e)
     except Exception as e:  # 클립보드 보관 실패 등, 아직 아무것도 안 함
         msg = "오류로 멈춤(%s). 보내지 않았습니다." % e
     finally:
